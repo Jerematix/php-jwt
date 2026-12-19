@@ -65,7 +65,11 @@ class JWT
         'RS384' => ['openssl', 'SHA384'],
         'RS512' => ['openssl', 'SHA512'],
         'PS256' => ['openssl', 'SHA256'],
-        'EdDSA' => ['sodium_crypto', 'EdDSA']
+        'EdDSA' => ['sodium_crypto', 'EdDSA'],
+        // RFC 9964, FIPS 204
+        'ML-DSA-44' => ['ml_dsa', '10496'],
+        'ML-DSA-65' => ['ml_dsa', '15616'],
+        'ML-DSA-87' => ['ml_dsa', '20736'],
     ];
 
     /**
@@ -323,6 +327,17 @@ class JWT
                 } catch (Exception $e) {
                     throw new DomainException($e->getMessage(), 0, $e);
                 }
+            case 'ml_dsa':
+                self::requireMlDsa();
+                if (!$key = openssl_pkey_get_private($key)) {
+                    throw new DomainException('OpenSSL unable to validate key');
+                }
+                self::validateMlDsaKey($key, $alg, (int) $algorithm);
+                $signature = '';
+                if (!\openssl_sign($msg, $signature, $key, 0)) {
+                    throw new DomainException('OpenSSL unable to sign data');
+                }
+                return $signature;
         }
 
         throw new DomainException('Algorithm not supported');
@@ -387,6 +402,23 @@ class JWT
                 } catch (Exception $e) {
                     throw new DomainException($e->getMessage(), 0, $e);
                 }
+            case 'ml_dsa':
+                self::requireMlDsa();
+                if (!$key = openssl_pkey_get_public($keyMaterial)) {
+                    throw new DomainException('OpenSSL unable to validate key');
+                }
+                self::validateMlDsaKey($key, $alg, (int) $algorithm);
+                // Pure ML-DSA with an empty context string (RFC 9964)
+                $success = \openssl_verify($msg, $signature, $key, 0);
+                if ($success === 1) {
+                    return true;
+                }
+                if ($success === 0) {
+                    return false;
+                }
+                throw new DomainException(
+                    'OpenSSL error: ' . \openssl_error_string()
+                );
             case 'hash_hmac':
             default:
                 if (!\is_string($keyMaterial)) {
@@ -737,6 +769,40 @@ class JWT
         }
         if ($keyDetails['bits'] < self::RSA_KEY_MIN_LENGTH) {
             throw new DomainException('Provided key is too short');
+        }
+    }
+
+    /**
+     * ML-DSA needs OpenSSL 3.5+ and PHP 8.4+, where openssl_sign() and openssl_verify()
+     * accept algorithm 0 (no digest).
+     *
+     * @throws DomainException
+     */
+    private static function requireMlDsa(): void
+    {
+        if (\PHP_VERSION_ID < 80400 || \OPENSSL_VERSION_NUMBER < 0x30500000) {
+            throw new DomainException('ML-DSA requires PHP 8.4 or later and OpenSSL 3.5 or later');
+        }
+    }
+
+    /**
+     * Make sure the key is an ML-DSA key of the parameter set of the algorithm
+     *
+     * @param OpenSSLAsymmetricKey $key
+     * @param string $alg ML-DSA-44, ML-DSA-65 or ML-DSA-87
+     * @param int $publicKeyBits Public key size of that parameter set
+     * @throws DomainException
+     */
+    private static function validateMlDsaKey(OpenSSLAsymmetricKey $key, string $alg, int $publicKeyBits): void
+    {
+        $keyDetails = openssl_pkey_get_details($key);
+        if (!$keyDetails || $keyDetails['bits'] !== $publicKeyBits) {
+            throw new DomainException('Provided key is not an ' . $alg . ' key');
+        }
+        foreach (['rsa', 'dsa', 'dh', 'ec', 'ed25519', 'x25519', 'ed448', 'x448'] as $classicalKeyType) {
+            if (isset($keyDetails[$classicalKeyType])) {
+                throw new DomainException('Provided key is not an ' . $alg . ' key');
+            }
         }
     }
 

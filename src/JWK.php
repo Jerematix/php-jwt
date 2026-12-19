@@ -46,6 +46,14 @@ class JWK
         'Ed25519' => true, // RFC 8037
     ];
 
+    // For keys with "kty" equal to "AKP" (Algorithm Key Pair, RFC 9964), "alg" defines the key format.
+    // DER header of the SubjectPublicKeyInfo (RFC 9881) of each supported algorithm, and the length of "pub":
+    private const AKP_ALGORITHMS = [
+        'ML-DSA-44' => ['30820532300b06096086480165030403110382052100', 1312],
+        'ML-DSA-65' => ['308207b2300b0609608648016503040312038207a100', 1952],
+        'ML-DSA-87' => ['30820a32300b060960864801650304031303820a2100', 2592],
+    ];
+
     /**
      * Parse a set of JWK keys
      *
@@ -113,8 +121,13 @@ class JWK
         }
 
         // Ignore unknown key types before interpreting their optional members (RFC 7517 section 5).
-        if (!\in_array($jwk['kty'], ['RSA', 'EC', 'OKP', 'oct'], true)) {
+        if (!\in_array($jwk['kty'], ['RSA', 'EC', 'OKP', 'oct', 'AKP'], true)) {
             return null;
+        }
+
+        if ($jwk['kty'] === 'AKP' && !isset($jwk['alg'])) {
+            // RFC 9964 section 3: "alg" is required, an AKP key must not get a default algorithm
+            throw new UnexpectedValueException('AKP keys must contain an "alg" parameter');
         }
 
         if (!isset($jwk['alg'])) {
@@ -195,6 +208,29 @@ class JWK
                 }
 
                 return new Key(JWT::urlsafeB64Decode($jwk['k']), $jwk['alg']);
+            case 'AKP':
+                if (!isset(self::AKP_ALGORITHMS[$jwk['alg']])) {
+                    // AKP is a generic key type, ignore keys of algorithms this library does not support
+                    return null;
+                }
+                if (isset($jwk['priv'])) {
+                    throw new UnexpectedValueException('Key data must be for a public key');
+                }
+                if (!isset($jwk['pub']) || !\is_string($jwk['pub'])) {
+                    throw new UnexpectedValueException('pub not set');
+                }
+
+                [$spkiHeader, $publicKeyLength] = self::AKP_ALGORITHMS[$jwk['alg']];
+                $publicKey = JWT::urlsafeB64Decode($jwk['pub']);
+                if (\strlen($publicKey) !== $publicKeyLength) {
+                    throw new UnexpectedValueException('Invalid ' . $jwk['alg'] . ' public key length');
+                }
+
+                $pem = \sprintf(
+                    "-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n",
+                    wordwrap(base64_encode((string) hex2bin($spkiHeader) . $publicKey), 64, "\n", true)
+                );
+                return new Key($pem, $jwk['alg']);
             default:
                 break;
         }
